@@ -1,165 +1,145 @@
-import asyncio
+"""
+Asynchronous UCloud Sandbox volume client.
 
-from typing import AsyncIterator, IO, List, Literal, Optional, Union, cast, overload
-from http import HTTPStatus
+This module is maintained in this repository (not synced from upstream).
+Volume management goes to `api.<domain>/volumes`; file and directory
+operations go to the volume content API at `volumecontent.<domain>`. Both
+authenticate with the API key.
+"""
+
+import asyncio
+from typing import (
+    IO,
+    Any,
+    AsyncIterator,
+    Dict,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Union,
+    overload,
+)
 
 import httpx
-
 from typing_extensions import Self, Unpack
 
-from ucloud_sandbox.api import handle_api_exception
-from ucloud_sandbox.api.client.api.volumes import (
-    post_volumes,
-    get_volumes,
-    get_volumes_volume_id,
-    delete_volumes_volume_id,
-)
-from ucloud_sandbox.api.client.models import (
-    NewVolume as NewVolumeModel,
-    Error,
-)
-from ucloud_sandbox.api.client.types import Response
-from ucloud_sandbox.api.client_async import get_api_client as get_core_api_client
+from ucloud_sandbox.api import make_async_logging_event_hooks, proxy_to_config
+from ucloud_sandbox.api import client_async as core_client_async
 from ucloud_sandbox.connection_config import (
     ApiParams,
     ClientFactory,
     ConnectionConfig,
-    ProxyTypes,
+    merge_api_params,
 )
 from ucloud_sandbox.exceptions import (
     NotFoundException,
-    VolumeException,
     VolumeNotFoundException,
     VolumePathNotFoundException,
 )
-from ucloud_sandbox.volume.client.api.volumes import (
-    get_volumecontent_volume_id_path as get_path,
-    get_volumecontent_volume_id_dir as get_dir,
-    post_volumecontent_volume_id_dir as post_dir,
-    delete_volumecontent_volume_id_path as delete_path,
-    patch_volumecontent_volume_id_path as patch_path,
-    put_volumecontent_volume_id_file as put_file,
-)
-from ucloud_sandbox.volume.client.models import (
-    Error as VolumeError,
-    PatchVolumecontentVolumeIDPathBody as PatchPathBody,
-    VolumeEntryStat as VolumeEntryStatApi,
-)
-from ucloud_sandbox.volume.client.types import File as FilePayload, UNSET
-from ucloud_sandbox.volume.client_async import get_api_client as get_volume_api_client
-from ucloud_sandbox.volume.client_async import (
-    get_streaming_api_client as get_streaming_volume_api_client,
-)
+from ucloud_sandbox.io_utils import aiter_io_chunks
+from ucloud_sandbox.volume import utils
 from ucloud_sandbox.volume.connection_config import (
+    FILE_TIMEOUT,
+    READ_TIMEOUT,
     VolumeApiParams,
     VolumeConnectionConfig,
-    FILE_TIMEOUT,
 )
-from ucloud_sandbox.volume.types import (
-    VolumeAndToken,
-    VolumeInfo,
-    VolumeEntryStat,
-)
-from ucloud_sandbox.io_utils import aiter_io_chunks
-from ucloud_sandbox.volume.utils import (
-    DualMethod,
-    convert_volume_entry_stat,
-)
+from ucloud_sandbox.volume.types import VolumeEntryStat, VolumeInfo
+from ucloud_sandbox.volume.utils import DualMethod
 
 
 class AsyncVolume(ClientFactory):
-    """UCloud Sandbox Volume for persistent storage that can be mounted to sandboxes (async)."""
+    """UCloud Sandbox volume: persistent storage with a capacity limit that can be
+    mounted to sandboxes, and whose files can be managed without a sandbox."""
 
     def __init__(
         self,
         volume_id: str,
         name: str,
-        token: Optional[str] = None,
-        domain: Optional[str] = None,
-        debug: Optional[bool] = None,
-        insecure_http: Optional[bool] = None,
-        proxy: Optional[ProxyTypes] = None,
+        info: Optional[VolumeInfo] = None,
+        **opts: Unpack[ApiParams],
     ):
-        self._volume_id = volume_id
-        self._name = name
-        self._token = token
-        self._domain = domain
-        self._debug = debug
-        self._insecure_http = insecure_http
-        self._proxy = proxy
+        """
+        Usually obtained from :meth:`AsyncVolume.create` or :meth:`AsyncVolume.connect`.
+
+        :param volume_id: Volume ID
+        :param name: Volume name
+        :param info: Volume information (capacity and usage), if already known
+        :param opts: Connection options used for later requests on this volume
+        """
+        self._info = info or VolumeInfo(volume_id=volume_id, name=name)
+        self._api_params: ApiParams = type(self)._resolve_api_params(**opts)
 
     @property
     def volume_id(self) -> str:
-        return self._volume_id
+        return self._info.volume_id
 
     @property
     def name(self) -> str:
-        return self._name
+        return self._info.name
 
     @property
-    def token(self) -> Optional[str]:
-        return self._token
+    def info(self) -> VolumeInfo:
+        """Volume information as of the last create, connect, or resize call."""
+        return self._info
 
-    def _get_volume_config(
-        self, **opts: Unpack[VolumeApiParams]
-    ) -> VolumeConnectionConfig:
-        return VolumeConnectionConfig(
-            domain=opts.get("domain") or self._domain,
-            debug=opts.get("debug") if opts.get("debug") is not None else self._debug,
-            insecure_http=(
-                opts.get("insecure_http")
-                if opts.get("insecure_http") is not None
-                else self._insecure_http
-            ),
-            token=opts.get("token") or self._token,
-            api_url=opts.get("api_url"),
-            request_timeout=opts.get("request_timeout"),
-            headers=opts.get("headers"),
-            logger=opts.get("logger"),
-            proxy=opts.get("proxy") if opts.get("proxy") is not None else self._proxy,
-        )
+    @property
+    def total_size_gib(self) -> Optional[int]:
+        return self._info.total_size_gib
+
+    @property
+    def used_size_gib(self) -> Optional[float]:
+        return self._info.used_size_gib
+
+    @property
+    def available_size_gib(self) -> Optional[float]:
+        return self._info.available_size_gib
+
+    # ------------------------------------------------------------------
+    # Volume management API (api.<domain>)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def _management_request(
+        params: ApiParams,
+        method: str,
+        url: str,
+        not_found_message: str,
+        json: Optional[Dict[str, Any]] = None,
+    ) -> httpx.Response:
+        config = ConnectionConfig(**params)
+        client = core_client_async.get_api_client(config).get_async_httpx_client()
+        response = await client.request(method, url, json=json)
+        utils.raise_for_status(response, VolumeNotFoundException, not_found_message)
+        return response
 
     @classmethod
-    async def create(cls, name: str, **opts: Unpack[ApiParams]) -> Self:
+    async def create(
+        cls,
+        name: str,
+        total_size_gib: Optional[int] = None,
+        **opts: Unpack[ApiParams],
+    ) -> Self:
         """
         Create a new volume.
 
-        :param name: Name of the volume
+        :param name: Name of the volume (letters, digits, `_` and `-`)
+        :param total_size_gib: Capacity in whole GiB, defaults to 1 GiB on the server
+        :param opts: Connection options
 
         :return: An AsyncVolume instance for the new volume
         """
-        config = ConnectionConfig(**cls._resolve_api_params(**opts))
-
-        api_client = get_core_api_client(config)
-        res = await post_volumes.asyncio_detailed(
-            body=NewVolumeModel(name=name),
-            client=api_client,
+        params = cls._resolve_api_params(**opts)
+        response = await cls._management_request(
+            params,
+            "POST",
+            utils.volumes_path(),
+            "Volume API not found",
+            json=utils.new_volume_body(name, total_size_gib),
         )
-
-        if res.status_code >= 300:
-            raise handle_api_exception(res, VolumeException)
-
-        if res.parsed is None:
-            raise Exception("Body of the request is None")
-
-        if isinstance(res.parsed, Error):
-            raise Exception(f"{res.parsed.message}: Request failed")
-
-        domain = (
-            res.parsed.domain
-            if isinstance(res.parsed.domain, str) and res.parsed.domain
-            else None
-        )
-        vol = cls(
-            volume_id=res.parsed.volume_id,
-            name=res.parsed.name,
-            token=res.parsed.token,
-            domain=domain or config.domain,
-            debug=config.debug,
-            insecure_http=config.insecure_http,
-            proxy=config.proxy,
-        )
-        return vol
+        info = utils.parse_volume(utils.parse_json(response))
+        return cls(info.volume_id, info.name, info=info, **params)
 
     @classmethod
     async def connect(cls, volume_id: str, **opts: Unpack[ApiParams]) -> Self:
@@ -167,151 +147,196 @@ class AsyncVolume(ClientFactory):
         Connect to an existing volume by ID.
 
         :param volume_id: Volume ID
+        :param opts: Connection options
 
         :return: An AsyncVolume instance for the existing volume
         """
-        info = await cls.get_info(volume_id, **opts)
-        config = ConnectionConfig(**cls._resolve_api_params(**opts))
-        return cls(
-            volume_id=volume_id,
-            name=info.name,
-            token=info.token,
-            domain=info.domain or config.domain,
-            debug=config.debug,
-            insecure_http=config.insecure_http,
-            proxy=config.proxy,
-        )
+        params = cls._resolve_api_params(**opts)
+        info = await cls._class_get_info(volume_id, **params)
+        return cls(info.volume_id, info.name, info=info, **params)
 
     @classmethod
     async def _class_get_info(
         cls, volume_id: str, **opts: Unpack[ApiParams]
-    ) -> VolumeAndToken:
+    ) -> VolumeInfo:
         """
-        Get information about a volume.
+        Get information about a volume, including capacity and usage.
 
         :param volume_id: Volume ID
+        :param opts: Connection options
 
-        :return: Volume info
+        :return: Volume information
         """
-        config = ConnectionConfig(**cls._resolve_api_params(**opts))
-
-        api_client = get_core_api_client(config)
-        res = await get_volumes_volume_id.asyncio_detailed(
-            volume_id,
-            client=api_client,
+        response = await cls._management_request(
+            cls._resolve_api_params(**opts),
+            "GET",
+            utils.volume_path(volume_id),
+            f"Volume {volume_id} not found",
         )
-
-        if res.status_code == 404:
-            raise VolumeNotFoundException(f"Volume {volume_id} not found")
-
-        if res.status_code >= 300:
-            raise handle_api_exception(res, VolumeException)
-
-        if res.parsed is None:
-            raise Exception("Body of the request is None")
-
-        if isinstance(res.parsed, Error):
-            raise Exception(f"{res.parsed.message}: Request failed")
-
-        domain = (
-            res.parsed.domain
-            if isinstance(res.parsed.domain, str) and res.parsed.domain
-            else None
-        )
-        return VolumeAndToken(
-            volume_id=res.parsed.volume_id,
-            name=res.parsed.name,
-            token=res.parsed.token,
-            domain=domain,
-        )
+        return utils.parse_volume(utils.parse_json(response))
 
     @classmethod
     async def _class_list(cls, **opts: Unpack[ApiParams]) -> List[VolumeInfo]:
         """
-        List all volumes.
+        List all volumes of the team.
+
+        :param opts: Connection options
 
         :return: List of volumes
         """
-        config = ConnectionConfig(**cls._resolve_api_params(**opts))
-
-        api_client = get_core_api_client(config)
-        res = await get_volumes.asyncio_detailed(
-            client=api_client,
+        response = await cls._management_request(
+            cls._resolve_api_params(**opts),
+            "GET",
+            utils.volumes_path(),
+            "Volume API not found",
         )
-
-        if res.status_code >= 300:
-            raise handle_api_exception(res, VolumeException)
-
-        if res.parsed is None:
-            return []
-
-        if isinstance(res.parsed, Error):
-            raise Exception(f"{res.parsed.message}: Request failed")
-
-        return [VolumeInfo(volume_id=v.volume_id, name=v.name) for v in res.parsed]
+        return utils.parse_volumes(utils.parse_json(response))
 
     @classmethod
     async def destroy(cls, volume_id: str, **opts: Unpack[ApiParams]) -> bool:
         """
-        Destroy a volume.
+        Destroy a volume and its data. A volume mounted by a running or paused
+        sandbox cannot be destroyed.
 
         :param volume_id: Volume ID
-        """
-        config = ConnectionConfig(**cls._resolve_api_params(**opts))
-
-        api_client = get_core_api_client(config)
-        res = await delete_volumes_volume_id.asyncio_detailed(
-            volume_id,
-            client=api_client,
-        )
-
-        if res.status_code == 404:
-            return False
-
-        if res.status_code >= 300:
-            raise handle_api_exception(res, VolumeException)
-
-        return True
-
-    async def _instance_list(
-        self, path: str, depth: Optional[int] = None, **opts: Unpack[VolumeApiParams]
-    ) -> List[VolumeEntryStat]:
-        """
-        List directory contents.
-
-        :param path: Path to the directory
-        :param depth: Number of layers deep to recurse into the directory
         :param opts: Connection options
 
-        :return: List of items (files and directories) in the directory
+        :return: `True` if the volume was destroyed, `False` if it did not exist
         """
-        config = self._get_volume_config(**opts)
-        api_client = get_volume_api_client(config)
+        try:
+            await cls._management_request(
+                cls._resolve_api_params(**opts),
+                "DELETE",
+                utils.volume_path(volume_id),
+                f"Volume {volume_id} not found",
+            )
+        except VolumeNotFoundException:
+            return False
+        return True
 
-        res = await get_dir.asyncio_detailed(
-            self._volume_id,
-            path=path,
-            depth=depth if depth is not None else UNSET,
-            client=api_client,
+    @classmethod
+    async def _class_resize(
+        cls, volume_id: str, total_size_gib: int, **opts: Unpack[ApiParams]
+    ) -> VolumeInfo:
+        """
+        Expand a volume. The new size must be greater than the current size.
+
+        :param volume_id: Volume ID
+        :param total_size_gib: New total capacity in whole GiB
+        :param opts: Connection options
+
+        :return: Updated volume information
+        """
+        response = await cls._management_request(
+            cls._resolve_api_params(**opts),
+            "POST",
+            utils.volume_resize_path(volume_id),
+            f"Volume {volume_id} not found",
+            json={"totalSizeGiB": utils.validate_size_gib(total_size_gib)},
+        )
+        return utils.parse_volume(utils.parse_json(response))
+
+    async def _instance_resize(
+        self, total_size_gib: int, **opts: Unpack[ApiParams]
+    ) -> VolumeInfo:
+        """
+        Expand this volume. The new size must be greater than the current size.
+
+        :param total_size_gib: New total capacity in whole GiB
+        :param opts: Connection options
+
+        :return: Updated volume information
+        """
+        params = merge_api_params(self._api_params, opts)
+        self._info = await type(self)._class_resize(
+            self.volume_id, total_size_gib, **params
+        )
+        return self._info
+
+    # ------------------------------------------------------------------
+    # Volume content API (volumecontent.<domain>)
+    # ------------------------------------------------------------------
+
+    def _content_config(self, opts: Mapping[str, Any]) -> VolumeConnectionConfig:
+        return VolumeConnectionConfig.from_api_params(self._api_params, **opts)
+
+    @staticmethod
+    def _content_client(
+        config: VolumeConnectionConfig,
+        timeout: Optional[float],
+        streaming: bool = False,
+    ) -> httpx.AsyncClient:
+        headers = utils.content_headers(config, {})
+        transport = core_client_async.get_httpx_transport(
+            proxy_to_config(config.proxy), READ_TIMEOUT if streaming else None
+        )
+        return httpx.AsyncClient(
+            base_url=config.api_url,
+            headers=headers,
+            timeout=httpx.Timeout(timeout),
+            transport=transport,
+            event_hooks=make_async_logging_event_hooks(config.logger),
         )
 
-        if res.status_code == 404:
-            raise VolumePathNotFoundException(f"Path {path} not found")
+    async def _content_request(
+        self,
+        method: str,
+        resource: str,
+        opts: Mapping[str, Any],
+        not_found_message: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        json: Optional[Dict[str, Any]] = None,
+        content: Any = None,
+        headers: Optional[Dict[str, str]] = None,
+        file_transfer: bool = False,
+    ) -> httpx.Response:
+        config = self._content_config(opts)
+        timeout = (
+            VolumeConnectionConfig._get_request_timeout(
+                FILE_TIMEOUT, opts.get("request_timeout")
+            )
+            if file_transfer
+            else config.request_timeout
+        )
+        async with self._content_client(config, timeout) as client:
+            response = await client.request(
+                method,
+                utils.content_path(self.volume_id, resource),
+                params=utils.query_params(params or {}),
+                json=json,
+                content=content,
+                headers=headers,
+            )
+        utils.raise_for_status(response, VolumePathNotFoundException, not_found_message)
+        return response
 
-        if res.status_code >= 300:
-            raise handle_api_exception(res, VolumeException)
+    async def _instance_list(
+        self,
+        path: str = ".",
+        depth: Optional[int] = None,
+        limit: Optional[int] = None,
+        **opts: Unpack[VolumeApiParams],
+    ) -> List[VolumeEntryStat]:
+        """
+        List directory contents. Directory symlinks are not followed.
 
-        if res.parsed is None:
-            return []
+        :param path: Directory to list, defaults to the volume root
+        :param depth: Recursion depth (1-10), defaults to 1 (immediate children)
+        :param limit: Maximum number of entries (1-10000), defaults to 1000 on the server;
+            listing more entries than the limit fails
+        :param opts: Connection options
 
-        if isinstance(res.parsed, VolumeError):
-            raise Exception(f"{res.parsed.message}: Request failed")
-
-        # VolumeDirectoryListing is a list according to the spec
-        if isinstance(res.parsed, list):
-            parsed_entries = cast(List[VolumeEntryStatApi], res.parsed)
-            return [convert_volume_entry_stat(entry) for entry in parsed_entries]
-        return []
+        :return: Entries in the directory
+        """
+        response = await self._content_request(
+            "GET",
+            "directories",
+            opts,
+            f"Path {path} not found",
+            params={"path": path, "depth": depth, "limit": limit},
+        )
+        return utils.parse_entries(utils.parse_json(response))
 
     async def make_dir(
         self,
@@ -320,101 +345,80 @@ class AsyncVolume(ClientFactory):
         gid: Optional[int] = None,
         mode: Optional[int] = None,
         force: Optional[bool] = None,
+        create_parents: Optional[bool] = None,
         **opts: Unpack[VolumeApiParams],
     ) -> VolumeEntryStat:
         """
         Create a directory.
 
-        :param path: Path to the directory to create
-        :param uid: User ID of the created directory
-        :param gid: Group ID of the created directory
-        :param mode: Mode of the created directory
-        :param force: Create parent directories if they don't exist
+        :param path: Path of the directory to create
+        :param uid: Owner user ID, defaults to 9090 on the server
+        :param gid: Owner group ID, defaults to 9090 on the server
+        :param mode: Directory mode, defaults to `0o777` on the server
+        :param force: Alias of `create_parents`, kept for backward compatibility
+        :param create_parents: Create missing parent directories; an existing
+            directory then succeeds without changing its metadata
         :param opts: Connection options
 
-        :return: Information about the created directory
+        :return: Information about the directory
         """
-        config = self._get_volume_config(**opts)
-        api_client = get_volume_api_client(config)
-
-        res = await post_dir.asyncio_detailed(
-            self._volume_id,
-            path=path,
-            uid=uid if uid is not None else UNSET,
-            gid=gid if gid is not None else UNSET,
-            mode=mode if mode is not None else UNSET,
-            force=force if force is not None else UNSET,
-            client=api_client,
+        parents = create_parents if create_parents is not None else force
+        response = await self._content_request(
+            "POST",
+            "directories",
+            opts,
+            f"Parent of {path} not found",
+            json={
+                "path": path,
+                **utils.drop_none(
+                    {"createParents": parents, "mode": mode, "uid": uid, "gid": gid}
+                ),
+            },
         )
-
-        if res.status_code == 404:
-            raise VolumePathNotFoundException(f"Path {path} not found")
-
-        if res.status_code >= 300:
-            raise handle_api_exception(res, VolumeException)
-
-        if res.parsed is None:
-            raise Exception("Body of the request is None")
-
-        if isinstance(res.parsed, VolumeError):
-            raise Exception(f"{res.parsed.message}: Request failed")
-
-        return convert_volume_entry_stat(res.parsed)
+        return utils.parse_entry(utils.parse_json(response))
 
     async def exists(self, path: str, **opts: Unpack[VolumeApiParams]) -> bool:
         """
-        Check whether a file or directory exists.
+        Check whether a path exists in the volume.
 
-        Uses get_info under the hood. Returns True if the path exists,
-        False if it does not (404). Other errors are re-raised.
-
-        :param path: Path to the file or directory
+        :param path: Path to check
         :param opts: Connection options
 
-        :return: True if the path exists, False otherwise
+        :return: `True` if the path exists, `False` otherwise
         """
         try:
-            await self.get_info(path, **opts)
+            await self._instance_get_info(path, **opts)
             return True
         except NotFoundException:
             return False
 
     async def _instance_get_info(
-        self, path: str, **opts: Unpack[VolumeApiParams]
+        self,
+        path: str,
+        follow_symlinks: Optional[bool] = None,
+        **opts: Unpack[VolumeApiParams],
     ) -> VolumeEntryStat:
         """
-        Get information about a file or directory.
+        Get metadata of a file, directory, or symlink. Use `.` or `/` for the volume root.
 
-        :param path: Path to the file or directory
+        :param path: Path to inspect
+        :param follow_symlinks: Inspect the symlink target instead of the link itself
         :param opts: Connection options
 
-        :return: Information about the entry
+        :return: Entry metadata
         """
-        config = self._get_volume_config(**opts)
-        api_client = get_volume_api_client(config)
-
-        res = await get_path.asyncio_detailed(
-            self._volume_id,
-            path=path,
-            client=api_client,
+        response = await self._content_request(
+            "GET",
+            "paths",
+            opts,
+            f"Path {path} not found",
+            params={"path": path, "followSymlinks": follow_symlinks},
         )
-
-        if res.status_code == 404:
-            raise VolumePathNotFoundException(f"Path {path} not found")
-
-        if res.status_code >= 300:
-            raise handle_api_exception(res, VolumeException)
-
-        if res.parsed is None:
-            raise Exception("Body of the request is None")
-
-        if isinstance(res.parsed, VolumeError):
-            raise Exception(f"{res.parsed.message}: Request failed")
-
-        return convert_volume_entry_stat(cast(VolumeEntryStatApi, res.parsed))
+        return utils.parse_entry(utils.parse_json(response))
 
     get_info = DualMethod(_class_get_info, _instance_get_info)
     list = DualMethod(_class_list, _instance_list)
+    resize = DualMethod(_class_resize, _instance_resize)
 
     async def update_metadata(
         self,
@@ -425,48 +429,69 @@ class AsyncVolume(ClientFactory):
         **opts: Unpack[VolumeApiParams],
     ) -> VolumeEntryStat:
         """
-        Update file or directory metadata.
+        Update the owner or mode of an entry. At least one of `uid`, `gid`, or `mode` is required.
 
-        :param path: Path to the file or directory
-        :param uid: User ID of the file or directory
-        :param gid: Group ID of the file or directory
-        :param mode: Mode of the file or directory
+        :param path: Path of the entry
+        :param uid: New owner user ID
+        :param gid: New owner group ID
+        :param mode: New mode
         :param opts: Connection options
 
-        :return: Updated entry information
+        :return: Updated entry metadata
         """
-        config = self._get_volume_config(**opts)
-        api_client = get_volume_api_client(config)
-
-        body = PatchPathBody(
-            uid=uid if uid is not None else UNSET,
-            gid=gid if gid is not None else UNSET,
-            mode=mode if mode is not None else UNSET,
+        response = await self._content_request(
+            "PATCH",
+            "paths",
+            opts,
+            f"Path {path} not found",
+            json=utils.metadata_update_body(path, uid, gid, mode),
         )
+        return utils.parse_entry(utils.parse_json(response))
 
-        res = await patch_path.asyncio_detailed(
-            self._volume_id,
-            path=path,
-            body=body,
-            client=api_client,
+    async def rename(
+        self,
+        source_path: str,
+        destination_path: str,
+        **opts: Unpack[VolumeApiParams],
+    ) -> VolumeEntryStat:
+        """
+        Rename or move an entry within the volume. The destination parent must
+        exist and the destination itself must not.
+
+        :param source_path: Current path
+        :param destination_path: New path
+        :param opts: Connection options
+
+        :return: Metadata of the renamed entry
+        """
+        response = await self._content_request(
+            "POST",
+            "paths/rename",
+            opts,
+            f"Path {source_path} or parent of {destination_path} not found",
+            json={"sourcePath": source_path, "destinationPath": destination_path},
         )
+        return utils.parse_entry(utils.parse_json(response))
 
-        if res.status_code == 404:
-            raise VolumePathNotFoundException(f"Path {path} not found")
+    async def remove(self, path: str, **opts: Unpack[VolumeApiParams]) -> None:
+        """
+        Remove a file, symlink, or directory (recursively). The volume root cannot be removed.
 
-        if res.status_code >= 300:
-            raise handle_api_exception(res, VolumeException)
-
-        if res.parsed is None:
-            raise Exception("Body of the request is None")
-
-        return convert_volume_entry_stat(cast(VolumeEntryStatApi, res.parsed))
+        :param path: Path to remove
+        :param opts: Connection options
+        """
+        await self._content_request(
+            "DELETE", "paths", opts, f"Path {path} not found", params={"path": path}
+        )
 
     @overload
     async def read_file(
         self,
         path: str,
         format: Literal["text"] = "text",
+        stream_idle_timeout: Optional[float] = None,
+        offset: Optional[int] = None,
+        length: Optional[int] = None,
         **opts: Unpack[VolumeApiParams],
     ) -> str: ...
 
@@ -475,6 +500,9 @@ class AsyncVolume(ClientFactory):
         self,
         path: str,
         format: Literal["bytes"],
+        stream_idle_timeout: Optional[float] = None,
+        offset: Optional[int] = None,
+        length: Optional[int] = None,
         **opts: Unpack[VolumeApiParams],
     ) -> bytes: ...
 
@@ -484,6 +512,8 @@ class AsyncVolume(ClientFactory):
         path: str,
         format: Literal["stream"],
         stream_idle_timeout: Optional[float] = None,
+        offset: Optional[int] = None,
+        length: Optional[int] = None,
         **opts: Unpack[VolumeApiParams],
     ) -> AsyncIterator[bytes]: ...
 
@@ -492,123 +522,104 @@ class AsyncVolume(ClientFactory):
         path: str,
         format: Literal["text", "bytes", "stream"] = "text",
         stream_idle_timeout: Optional[float] = None,
+        offset: Optional[int] = None,
+        length: Optional[int] = None,
         **opts: Unpack[VolumeApiParams],
     ) -> Union[str, bytes, AsyncIterator[bytes]]:
         """
-        Read file content.
-
-        You can pass `text`, `bytes`, or `stream` to `format` to change the return type.
+        Read file content, optionally only a byte range of it.
 
         :param path: Path to the file
-        :param format: Format of the file content—`text` by default
-        :param stream_idle_timeout: Idle timeout in **seconds** for a streamed
-            read (`format="stream"`)—abort with `httpx.ReadTimeout` if the
-            response head or the next chunk doesn't arrive within this
-            window. Resets on every chunk, so it bounds a stalled stream
-            without limiting total transfer time. Defaults to the
-            transport-wide idle read timeout (60 seconds); pass `0` to
-            disable.
+        :param format: `text` (default), `bytes`, or `stream` (async iterator of byte chunks)
+        :param stream_idle_timeout: Idle timeout in **seconds** for `format="stream"`:
+            abort with `httpx.ReadTimeout` when the response head or the next chunk
+            does not arrive in time. Resets on every chunk. Defaults to the
+            transport-wide idle read timeout (60 seconds); pass `0` to disable.
+        :param offset: First byte to read, defaults to 0
+        :param length: Number of bytes to read, defaults to the rest of the file
         :param opts: Connection options
 
         :return: File content as string, bytes, or async iterator of bytes
         """
-        config = self._get_volume_config(**opts)
-        api_client = get_volume_api_client(config)
-
+        range_value = utils.range_header(offset, length)
+        start, end = utils.range_window(offset, length)
+        headers = {"Range": range_value} if range_value else None
         params = {"path": path}
-        timeout = VolumeConnectionConfig._get_request_timeout(
-            FILE_TIMEOUT, opts.get("request_timeout")
-        )
+        not_found = f"Path {path} not found"
 
         if format == "stream":
-            # Through the pyqwest adapter a per-request timeout is a
-            # whole-request deadline that would kill long downloads, so a
-            # streamed read is sent with one only when the caller set
-            # `request_timeout` explicitly (making it the total-transfer
-            # deadline).
+            config = self._content_config(opts)
+            # A per-request timeout is a whole-request deadline through the
+            # pyqwest adapter, so streamed reads only get one when the caller
+            # set `request_timeout` explicitly.
             stream_timeout = VolumeConnectionConfig._get_request_timeout(
                 None, opts.get("request_timeout")
             )
             # By default a stalled stream is bounded by the streaming
-            # transport's idle read timeout (see `get_streaming_transport`).
-            # An explicit `stream_idle_timeout` is applied per read with
-            # `wait_for` instead, on the regular transport — so values above
-            # the transport bound aren't capped by it and `0` disables idle
-            # bounding entirely. (The sync client can't interrupt a blocking
-            # read, so only the async flavor honors the per-call value.)
-            stream_client = (
-                get_streaming_volume_api_client(config)
-                if stream_idle_timeout is None
-                else api_client
+            # transport's idle read timeout. An explicit `stream_idle_timeout`
+            # is applied per read with `wait_for` on the regular transport, so
+            # larger values are not capped by the transport bound and `0`
+            # disables idle bounding.
+            client = self._content_client(
+                config, stream_timeout, streaming=stream_idle_timeout is None
             )
+            url = utils.content_path(self.volume_id, "files")
 
             async def read_bounded(awaitable):
                 if not stream_idle_timeout:
                     return await awaitable
                 return await asyncio.wait_for(awaitable, stream_idle_timeout)
 
-            async def stream_file() -> AsyncIterator[bytes]:
-                # `read_bounded` expires as a `wait_for` timeout; keep the
-                # httpx exception the streamed-read contract established (the
-                # transport-wide bound already surfaces as one).
-                try:
-                    stream_cm = stream_client.get_async_httpx_client().stream(
-                        method="GET",
-                        url=f"/volumecontent/{self._volume_id}/file",
-                        params=params,
-                        timeout=stream_timeout,
-                    )
-                    response = await read_bounded(stream_cm.__aenter__())
+            async def raw_chunks(response: httpx.Response) -> AsyncIterator[bytes]:
+                iterator = response.aiter_bytes()
+                while True:
                     try:
-                        if response.status_code == 404:
-                            raise VolumePathNotFoundException(f"Path {path} not found")
+                        yield await read_bounded(iterator.__anext__())
+                    except StopAsyncIteration:
+                        return
 
-                        if response.status_code >= 300:
-                            api_response = Response(
-                                status_code=HTTPStatus(response.status_code),
-                                content=await response.aread(),
-                                headers=response.headers,
-                                parsed=None,
-                            )
-                            raise handle_api_exception(api_response, VolumeException)
-
-                        chunks = response.aiter_bytes()
-                        while True:
-                            try:
-                                chunk = await read_bounded(chunks.__anext__())
-                            except StopAsyncIteration:
-                                break
-                            yield chunk
-                    finally:
-                        await stream_cm.__aexit__(None, None, None)
+            async def stream_file() -> AsyncIterator[bytes]:
+                try:
+                    async with client:
+                        request = client.build_request(
+                            "GET", url, params=params, headers=headers
+                        )
+                        response = await read_bounded(client.send(request, stream=True))
+                        try:
+                            if response.status_code >= 300:
+                                await response.aread()
+                                utils.raise_for_status(
+                                    response, VolumePathNotFoundException, not_found
+                                )
+                            chunks: AsyncIterator[bytes] = raw_chunks(response)
+                            if range_value and response.status_code == 200:
+                                chunks = utils.aslice_chunks(chunks, start, end)
+                            async for chunk in chunks:
+                                yield chunk
+                        finally:
+                            await response.aclose()
                 except asyncio.TimeoutError as e:
                     raise httpx.ReadTimeout(str(e)) from e
 
             return stream_file()
 
-        response = await api_client.get_async_httpx_client().request(
-            method="GET",
-            url=f"/volumecontent/{self._volume_id}/file",
+        response = await self._content_request(
+            "GET",
+            "files",
+            opts,
+            not_found,
             params=params,
-            timeout=timeout,
+            headers=headers,
+            file_transfer=True,
         )
-
-        if response.status_code == 404:
-            raise VolumePathNotFoundException(f"Path {path} not found")
-
-        if response.status_code >= 300:
-            api_response = Response(
-                status_code=HTTPStatus(response.status_code),
-                content=response.content,
-                headers=response.headers,
-                parsed=None,
-            )
-            raise handle_api_exception(api_response, VolumeException)
+        body = response.content
+        if range_value and response.status_code == 200:
+            # The server ignored the Range header and sent the whole file.
+            body = body[start:end]
 
         if format == "bytes":
-            return response.content
-        else:
-            return response.text
+            return body
+        return body.decode("utf-8", errors="replace")
 
     async def write_file(
         self,
@@ -621,88 +632,41 @@ class AsyncVolume(ClientFactory):
         **opts: Unpack[VolumeApiParams],
     ) -> VolumeEntryStat:
         """
-        Write content to a file.
+        Upload a file.
 
-        Writing to a file that doesn't exist creates the file.
-        Writing to a file that already exists overwrites the file.
+        Without `force`, writing to an existing path or into a missing parent
+        directory fails. A failed upload leaves an existing file unchanged.
+        Directories and symlinks are never overwritten.
 
         :param path: Path to the file
-        :param data: Data to write to the file. Data can be a string, bytes, or IO. File-like objects are streamed in chunks instead of being buffered in memory.
-        :param uid: User ID of the created file
-        :param gid: Group ID of the created file
-        :param mode: Mode of the created file
-        :param force: Force overwrite of an existing file
+        :param data: Content as string, bytes, or a file-like object (streamed in chunks)
+        :param uid: Owner user ID, defaults to 9090 on the server
+        :param gid: Owner group ID, defaults to 9090 on the server
+        :param mode: File mode, defaults to `0o666` on the server
+        :param force: Create missing parent directories and replace an existing regular file
         :param opts: Connection options
 
-        :return: Information about the written file
+        :return: Metadata of the written file
         """
-        config = self._get_volume_config(**opts)
-        upload_timeout = VolumeConnectionConfig._get_request_timeout(
-            FILE_TIMEOUT, opts.get("request_timeout")
-        )
-        api_client = get_volume_api_client(config)
-        if upload_timeout is not None:
-            api_client = api_client.with_timeout(httpx.Timeout(upload_timeout))
-
         content: Union[bytes, AsyncIterator[bytes]]
         if isinstance(data, str):
             content = data.encode("utf-8")
         elif isinstance(data, bytes):
             content = data
         elif hasattr(data, "read"):
-            # Stream file-like objects in chunks without buffering them in
-            # memory. Async httpx requires an async iterable request body.
+            # Async httpx requires an async iterable request body.
             content = aiter_io_chunks(data)
         else:
             raise ValueError(f"Unsupported data type: {type(data)}")
 
-        res = await put_file.asyncio_detailed(
-            self._volume_id,
-            body=FilePayload(payload=content),  # type: ignore[arg-type]  # httpx accepts bytes and streamable content directly
-            path=path,
-            uid=uid if uid is not None else UNSET,
-            gid=gid if gid is not None else UNSET,
-            mode=mode if mode is not None else UNSET,
-            force=force if force is not None else UNSET,
-            client=api_client,
+        response = await self._content_request(
+            "PUT",
+            "files",
+            opts,
+            f"Parent of {path} not found",
+            params={"path": path, "force": force, "mode": mode, "uid": uid, "gid": gid},
+            content=content,
+            headers={"Content-Type": "application/octet-stream"},
+            file_transfer=True,
         )
-
-        if res.status_code == 404:
-            raise VolumePathNotFoundException(f"Path {path} not found")
-
-        if res.status_code >= 300:
-            raise handle_api_exception(res, VolumeException)
-
-        if res.parsed is None:
-            raise Exception("Body of the request is None")
-
-        if isinstance(res.parsed, VolumeError):
-            raise Exception(f"{res.parsed.message}: Request failed")
-
-        return convert_volume_entry_stat(cast(VolumeEntryStatApi, res.parsed))
-
-    async def remove(
-        self,
-        path: str,
-        **opts: Unpack[VolumeApiParams],
-    ) -> None:
-        """
-        Remove a file or directory.
-
-        :param path: Path to the file or directory to remove
-        :param opts: Connection options
-        """
-        config = self._get_volume_config(**opts)
-        api_client = get_volume_api_client(config)
-
-        res = await delete_path.asyncio_detailed(
-            self._volume_id,
-            path=path,
-            client=api_client,
-        )
-
-        if res.status_code == 404:
-            raise VolumePathNotFoundException(f"Path {path} not found")
-
-        if res.status_code >= 300:
-            raise handle_api_exception(res, VolumeException)
+        return utils.parse_entry(utils.parse_json(response))

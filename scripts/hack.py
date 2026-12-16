@@ -16,6 +16,9 @@ DEFAULT_DOMAIN = f"{DEFAULT_REGION}.sandbox.ucloudai.com"
 CN_BASE_IMAGE = "uhub.service.ucloud.cn/agent-sandbox-public/base_cn:latest"
 DEFAULT_BASE_IMAGE = "uhub.service.ucloud.cn/agent-sandbox-public/base:latest"
 DOMAIN_CONFIG_PATH = PACKAGE_DIR / "domain_config.py"
+# Directories maintained in this repository instead of synced from upstream.
+# `scripts/sync_upstreams.sh` preserves them and this script never patches them.
+SELF_MAINTAINED_DIRS = (PACKAGE_DIR / "volume",)
 DOMAIN_CONFIG_IMPORT = (
     "from ucloud_sandbox.domain_config import get_ucloud_sandbox_domain\n"
 )
@@ -265,17 +268,6 @@ def patch_connection_config(path: Path, text: str) -> str:
             '        return f"https://{self.get_host(sandbox_id, sandbox_domain, self.envd_port)}"',
         )
 
-    if path == PACKAGE_DIR / "volume" / "connection_config.py":
-        text = add_domain_config_import(text)
-        text = text.replace(
-            'return os.getenv("UCLOUD_SANDBOX_DOMAIN") or "cn-wlcb.sandbox.ucloudai.com"',
-            "return get_ucloud_sandbox_domain()",
-        )
-        text = text.replace(
-            "Domain to use for the volume API, defaults to `UCLOUD_SANDBOX_DOMAIN` or `cn-wlcb.sandbox.ucloudai.com`.",
-            "Domain to use for the volume API, defaults to `UCLOUD_SANDBOX_REGION`, `UCLOUD_SANDBOX_DOMAIN`, or the default UCloud Sandbox domain.",
-        )
-
     if path == PACKAGE_DIR / "sandbox_domains.py":
         text = re.sub(
             r"SUPPORTED_SANDBOX_DOMAINS = \(.*?\)",
@@ -489,97 +481,6 @@ def patch_insecure_http(path: Path, text: str) -> str:
             "                ),\n",
         )
 
-    if path == PACKAGE_DIR / "volume" / "connection_config.py":
-        if "    insecure_http: Optional[bool]\n" in text:
-            return text
-
-        text = replace_once(
-            path,
-            text,
-            "    debug: Optional[bool]\n"
-            '    """Whether to use debug mode, defaults to `UCLOUD_SANDBOX_DEBUG` environment variable."""\n',
-            "    debug: Optional[bool]\n"
-            '    """Whether to use debug mode, defaults to `UCLOUD_SANDBOX_DEBUG` environment variable."""\n\n'
-            "    insecure_http: Optional[bool]\n"
-            '    """Whether to use HTTP instead of HTTPS, defaults to `UCLOUD_SANDBOX_INSECURE_HTTP`."""\n',
-        )
-        text = text.replace(
-            '    """URL to use for the volume API, defaults to `UCLOUD_SANDBOX_VOLUME_API_URL` or `https://api.<domain>`."""',
-            '    """URL to use for the volume API, defaults to `UCLOUD_SANDBOX_VOLUME_API_URL` or `<protocol>://api.<domain>`."""',
-        )
-        text = replace_once(
-            path,
-            text,
-            "    def _volume_api_url():\n"
-            '        return os.getenv("UCLOUD_SANDBOX_VOLUME_API_URL")\n',
-            "    def _volume_api_url():\n"
-            '        return os.getenv("UCLOUD_SANDBOX_VOLUME_API_URL")\n\n'
-            "    @staticmethod\n"
-            "    def _insecure_http():\n"
-            '        return os.getenv("UCLOUD_SANDBOX_INSECURE_HTTP", "false").lower() == "true"\n',
-        )
-        text = replace_once(
-            path,
-            text,
-            "        domain: Optional[str] = None,\n"
-            "        debug: Optional[bool] = None,\n"
-            "        token: Optional[str] = None,\n",
-            "        domain: Optional[str] = None,\n"
-            "        debug: Optional[bool] = None,\n"
-            "        insecure_http: Optional[bool] = None,\n"
-            "        token: Optional[str] = None,\n",
-        )
-        text = replace_once(
-            path,
-            text,
-            "        self.domain = domain or self._domain()\n"
-            "        self.debug = debug if debug is not None else self._debug()\n\n"
-            "        self.api_url = (\n"
-            "            api_url\n"
-            "            or self._volume_api_url()\n"
-            '            or ("http://localhost:8080" if self.debug else f"https://api.{self.domain}")\n'
-            "        )\n",
-            "        self.domain = domain or self._domain()\n"
-            "        self.debug = debug if debug is not None else self._debug()\n"
-            "        self.insecure_http = (\n"
-            "            True\n"
-            "            if self.debug\n"
-            "            else (\n"
-            "                insecure_http\n"
-            "                if insecure_http is not None\n"
-            "                else self._insecure_http()\n"
-            "            )\n"
-            "        )\n"
-            '        protocol = "http" if self.insecure_http else "https"\n\n'
-            "        self.api_url = (\n"
-            "            api_url\n"
-            "            or self._volume_api_url()\n"
-            "            or (\n"
-            '                "http://localhost:8080"\n'
-            "                if self.debug\n"
-            '                else f"{protocol}://api.{self.domain}"\n'
-            "            )\n"
-            "        )\n",
-        )
-        text = replace_once(
-            path,
-            text,
-            '        debug = opts.get("debug")\n',
-            '        debug = opts.get("debug")\n'
-            '        insecure_http = opts.get("insecure_http")\n',
-        )
-        text = replace_once(
-            path,
-            text,
-            "                debug=debug if debug is not None else self.debug,\n",
-            "                debug=debug if debug is not None else self.debug,\n"
-            "                insecure_http=(\n"
-            "                    insecure_http\n"
-            "                    if insecure_http is not None\n"
-            "                    else self.insecure_http\n"
-            "                ),\n",
-        )
-
     if path == PACKAGE_DIR / "sandbox" / "main.py":
         if '    def get_url(self, port: int, path: str = "") -> str:\n' in text:
             return text
@@ -643,53 +544,6 @@ def patch_insecure_http(path: Path, text: str) -> str:
             'self._url = self.__desktop.get_url(self._port, "/vnc.html")',
         )
 
-    if path in {
-        PACKAGE_DIR / "volume" / "volume_sync.py",
-        PACKAGE_DIR / "volume" / "volume_async.py",
-    }:
-        if "        self._insecure_http = insecure_http\n" in text:
-            return text
-
-        text = replace_once(
-            path,
-            text,
-            "        domain: Optional[str] = None,\n"
-            "        debug: Optional[bool] = None,\n"
-            "        proxy: Optional[ProxyTypes] = None,\n",
-            "        domain: Optional[str] = None,\n"
-            "        debug: Optional[bool] = None,\n"
-            "        insecure_http: Optional[bool] = None,\n"
-            "        proxy: Optional[ProxyTypes] = None,\n",
-        )
-        text = replace_once(
-            path,
-            text,
-            "        self._domain = domain\n"
-            "        self._debug = debug\n"
-            "        self._proxy = proxy\n",
-            "        self._domain = domain\n"
-            "        self._debug = debug\n"
-            "        self._insecure_http = insecure_http\n"
-            "        self._proxy = proxy\n",
-        )
-        text = replace_once(
-            path,
-            text,
-            '            debug=opts.get("debug") if opts.get("debug") is not None else self._debug,\n',
-            '            debug=opts.get("debug") if opts.get("debug") is not None else self._debug,\n'
-            "            insecure_http=(\n"
-            '                opts.get("insecure_http")\n'
-            '                if opts.get("insecure_http") is not None\n'
-            "                else self._insecure_http\n"
-            "            ),\n",
-        )
-        text = text.replace(
-            "            debug=config.debug,\n            proxy=config.proxy,\n",
-            "            debug=config.debug,\n"
-            "            insecure_http=config.insecure_http,\n"
-            "            proxy=config.proxy,\n",
-        )
-
     return text
 
 
@@ -734,6 +588,8 @@ def main() -> int:
 
     changed = []
     for path in sorted(PACKAGE_DIR.rglob("*.py")):
+        if any(path.is_relative_to(d) for d in SELF_MAINTAINED_DIRS):
+            continue
         if patch_file(path):
             changed.append(path.relative_to(REPO_ROOT).as_posix())
 

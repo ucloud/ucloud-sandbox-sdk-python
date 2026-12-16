@@ -3,7 +3,10 @@ import inspect
 import pytest
 from packaging.version import Version
 
-from ucloud_sandbox.code_interpreter import code_interpreter_async, code_interpreter_sync
+from ucloud_sandbox.code_interpreter import (
+    code_interpreter_async,
+    code_interpreter_sync,
+)
 from ucloud_sandbox.code_interpreter.constants import JUPYTER_PORT
 from ucloud_sandbox.connection_config import ConnectionConfig
 from ucloud_sandbox.desktop import main as desktop_main
@@ -27,9 +30,7 @@ def _sandbox(**config_opts) -> SandboxBase:
         envd_version=Version("0.1.0"),
         envd_access_token=None,
         traffic_access_token=None,
-        connection_config=ConnectionConfig(
-            domain="private.example", **config_opts
-        ),
+        connection_config=ConnectionConfig(domain="private.example", **config_opts),
     )
 
 
@@ -62,7 +63,7 @@ def test_volume_config_uses_region_env(monkeypatch):
     config = VolumeConnectionConfig()
 
     assert config.domain == "cn-sh2.sandbox.ucloudai.com"
-    assert config.api_url == "https://api.cn-sh2.sandbox.ucloudai.com"
+    assert config.api_url == "https://volumecontent.cn-sh2.sandbox.ucloudai.com"
 
 
 def test_insecure_http_supports_all_sandbox_urls(monkeypatch):
@@ -103,7 +104,7 @@ def test_insecure_http_uses_environment(monkeypatch):
         "http://49983-sandbox-id.private.example"
     )
     assert volume_config.insecure_http is True
-    assert volume_config.api_url == "http://api.private.example"
+    assert volume_config.api_url == "http://volumecontent.private.example"
 
 
 def test_secure_https_is_the_default(monkeypatch):
@@ -210,15 +211,23 @@ def test_volume_instances_preserve_insecure_http_setting(monkeypatch):
         insecure_http=True,
     )
 
-    assert volume._get_volume_config().api_url == "http://api.private.example"
-    assert async_volume._get_volume_config().api_url == "http://api.private.example"
+    assert volume._content_config({}).api_url == "http://volumecontent.private.example"
+    assert (
+        async_volume._content_config({}).api_url
+        == "http://volumecontent.private.example"
+    )
 
 
 def test_builtin_templates_use_system_namespace():
     assert SandboxBase.default_template == "system/base"
     assert SandboxBase.default_mcp_template == "system/mcp-gateway"
-    assert code_interpreter_sync.Sandbox.default_template == "system/code-interpreter-v1"
-    assert code_interpreter_async.AsyncSandbox.default_template == "system/code-interpreter-v1"
+    assert (
+        code_interpreter_sync.Sandbox.default_template == "system/code-interpreter-v1"
+    )
+    assert (
+        code_interpreter_async.AsyncSandbox.default_template
+        == "system/code-interpreter-v1"
+    )
     assert desktop_main.Sandbox.default_template == "system/desktop"
 
 

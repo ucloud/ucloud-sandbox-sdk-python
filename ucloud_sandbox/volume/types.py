@@ -1,11 +1,32 @@
+"""
+Public data types for UCloud Sandbox volumes.
+
+This module is maintained in this repository (not synced from upstream).
+"""
+
 import datetime
 from dataclasses import dataclass
+from enum import Enum
 from typing import Optional
 
-from ucloud_sandbox.volume.client.models.volume_entry_stat_type import VolumeEntryStatType
 
-# Type alias for file type enum
-VolumeFileType = VolumeEntryStatType
+class VolumeFileType(str, Enum):
+    """Type of an entry stored in a volume."""
+
+    FILE = "file"
+    DIRECTORY = "directory"
+    SYMLINK = "symlink"
+    OTHER = "other"
+    UNKNOWN = "other"
+    """Alias of `OTHER`, kept for backward compatibility."""
+
+    def __str__(self) -> str:
+        return str(self.value)
+
+    @classmethod
+    def _missing_(cls, value):
+        # Unknown entry types from newer servers degrade to OTHER.
+        return cls.OTHER
 
 
 @dataclass
@@ -16,46 +37,49 @@ class VolumeInfo:
     """Volume ID."""
     name: str
     """Volume name."""
+    total_size_gib: Optional[int] = None
+    """Total capacity in whole GiB. `None` for legacy volumes without a capacity limit."""
+    used_size_gib: Optional[float] = None
+    """Used capacity in GiB. `None` for legacy volumes."""
+    available_size_gib: Optional[float] = None
+    """Available capacity in GiB. `None` for legacy volumes."""
+    created_at: Optional[datetime.datetime] = None
+    """Volume creation time, when available."""
 
 
-@dataclass
-class VolumeAndToken(VolumeInfo):
-    """Information about a volume and its auth token."""
+VolumeAndToken = VolumeInfo
+"""Deprecated alias of :class:`VolumeInfo`.
 
-    token: str
-    """Volume auth token."""
-    domain: Optional[str] = None
-    """Domain to use as the destination for volume content requests, replacing
-    the default ``api.<domain>`` host. Only set for teams connected to a custom
-    (BYOC) cluster; ``None`` otherwise."""
+Volume content requests now authenticate with the API key, so volumes no
+longer carry a separate content token."""
 
 
 @dataclass
 class VolumeEntryStat:
-    """Volume entry stat information."""
+    """Metadata of a file, directory, or symlink inside a volume."""
 
     name: str
-    """Name of the filesystem object."""
+    """Entry basename; `.` denotes the volume root."""
     type: VolumeFileType
-    """Type of the filesystem object."""
+    """Entry type."""
     path: str
-    """Path to the filesystem object."""
+    """Normalized path relative to the volume root."""
     size: int
-    """Size of the filesystem object."""
+    """Entry size in bytes. A directory's size excludes its contents."""
     mode: int
-    """Mode of the filesystem object."""
+    """POSIX permission bits."""
     uid: int
-    """User ID of the filesystem object."""
+    """Owner user ID."""
     gid: int
-    """Group ID of the filesystem object."""
-    atime: datetime.datetime
-    """Access time."""
+    """Owner group ID."""
     mtime: datetime.datetime
     """Modification time."""
-    ctime: datetime.datetime
-    """Creation time."""
+    atime: Optional[datetime.datetime] = None
+    """Last access time, when available."""
+    ctime: Optional[datetime.datetime] = None
+    """Creation time, only when supported by the filesystem."""
     target: Optional[str] = None
-    """Target path for symlinks."""
+    """Symlink target, when inspecting the link itself."""
 
 
 __all__ = [

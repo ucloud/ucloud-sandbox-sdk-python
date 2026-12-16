@@ -8,6 +8,11 @@ CODE_INTERPRETER_PACKAGE_PATH="$E2B_SUBMODULE_PATH/packages/code-interpreter-pyt
 DESKTOP_PACKAGE_PATH="$E2B_SUBMODULE_PATH/packages/desktop-python/e2b_desktop"
 TARGET_PACKAGE_PATH="ucloud_sandbox"
 
+# Subdirectories of the target package maintained in this repository instead of
+# synced from upstream. They survive the sync, and the upstream copies are
+# discarded. Keep in sync with SELF_MAINTAINED_DIRS in scripts/hack.py.
+SELF_MAINTAINED_PATHS=("volume")
+
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
@@ -48,6 +53,8 @@ assert_source_dir() {
 replace_dir() {
   local source_path="$1"
   local target_path="$2"
+  shift 2
+  local preserved=("$@")
   local source_dir="$REPO_ROOT/$source_path"
   local target_dir="$REPO_ROOT/$target_path"
 
@@ -58,9 +65,29 @@ replace_dir() {
 
   mkdir -p "$target_dir"
 
+  local find_args=("$target_dir" -mindepth 1 -maxdepth 1)
+  local name
+  for name in "${preserved[@]}"; do
+    find_args+=(! -name "$name")
+  done
+
   echo "Replacing $target_path with $source_path"
-  find "$target_dir" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-  cp -a "$source_dir"/. "$target_dir"/
+  find "${find_args[@]}" -exec rm -rf {} +
+
+  # Copy upstream, skipping the preserved entries.
+  local entry base skip
+  for entry in "$source_dir"/* "$source_dir"/.[!.]*; do
+    [ -e "$entry" ] || continue
+    base="$(basename "$entry")"
+    skip=0
+    for name in "${preserved[@]}"; do
+      if [ "$base" = "$name" ]; then
+        skip=1
+        echo "  Keeping self-maintained $target_path/$base"
+      fi
+    done
+    [ "$skip" -eq 1 ] || cp -a "$entry" "$target_dir"/
+  done
 }
 
 ensure_upstream_sources
@@ -73,7 +100,7 @@ if [ -L "$TARGET_DIR" ]; then
   exit 1
 fi
 
-replace_dir "$E2B_PACKAGE_PATH" "$TARGET_PACKAGE_PATH"
+replace_dir "$E2B_PACKAGE_PATH" "$TARGET_PACKAGE_PATH" "${SELF_MAINTAINED_PATHS[@]}"
 replace_dir "$CODE_INTERPRETER_PACKAGE_PATH" "$TARGET_PACKAGE_PATH/code_interpreter"
 replace_dir "$DESKTOP_PACKAGE_PATH" "$TARGET_PACKAGE_PATH/desktop"
 
