@@ -2,15 +2,14 @@
 Shared pytest configuration.
 
 Command-line options must be registered in the top-level conftest, otherwise
-`pytest tests/` would reject them before `tests/e2e/volume/conftest.py` is loaded.
-The options and the perf summary belong to the volume e2e suite in `tests/e2e/volume/`.
+`pytest tests/` would reject them before `tests/e2e/*/conftest.py` is loaded.
 """
 
 import json
 import os
 
 
-from tests.e2e.volume.support import (
+from tests.e2e.support import (
     FLAGS,
     OPTIONS,
     PERF_RESULTS,
@@ -20,7 +19,7 @@ from tests.e2e.volume.support import (
 
 
 def pytest_addoption(parser):
-    group = parser.getgroup("volume-e2e", "UCloud Sandbox volume e2e tests")
+    group = parser.getgroup("e2e", "UCloud Sandbox e2e tests")
     for name, env, default, help_text in OPTIONS:
         suffix = f", default {default}" if default else ""
         group.addoption(name, default=None, help=f"{help_text} (env {env}{suffix})")
@@ -33,7 +32,7 @@ def pytest_addoption(parser):
 def pytest_configure(config):
     for marker in (
         "e2e: talks to a real UCloud Sandbox environment",
-        "sandbox: creates sandboxes that mount volumes",
+        "sandbox: creates sandboxes",
         "capacity: fills a volume up to its capacity limit",
         "slow: uploads more than 1 GiB through the API, needs --e2e-slow",
         "perf: measures IO performance and adds rows to the perf report",
@@ -45,9 +44,9 @@ def pytest_configure(config):
 def pytest_report_header(config):
     settings = load_settings(config)
     if settings is None:
-        return "volume e2e: disabled (needs UCLOUD_SANDBOX_API_KEY and tests/e2e selected, or --e2e)"
+        return "e2e: disabled (needs UCLOUD_SANDBOX_API_KEY and tests/e2e selected, or --e2e)"
     return (
-        f"volume e2e: domain={settings.effective_domain} "
+        f"e2e: domain={settings.effective_domain} "
         f"volume_api_url={os.getenv('UCLOUD_SANDBOX_VOLUME_API_URL') or 'default'} "
         f"insecure_http={os.getenv('UCLOUD_SANDBOX_INSECURE_HTTP') or 'false'} "
         f"slow={settings.slow}"
