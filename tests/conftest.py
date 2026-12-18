@@ -33,6 +33,7 @@ def pytest_configure(config):
     for marker in (
         "e2e: talks to a real UCloud Sandbox environment",
         "sandbox: creates sandboxes",
+        "template: builds and uses custom templates",
         "capacity: fills a volume up to its capacity limit",
         "slow: uploads more than 1 GiB through the API, needs --e2e-slow",
         "perf: measures IO performance and adds rows to the perf report",

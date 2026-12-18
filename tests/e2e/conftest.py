@@ -1,9 +1,9 @@
 """
-Fixtures shared by all e2e suites (volume and sandbox).
+Fixtures shared by all e2e suites (volume, sandbox and template).
 
 Every test under `tests/e2e/` is skipped unless an API key is configured and
-the e2e path is selected, see `tests/e2e/volume/README.md` and
-`tests/e2e/sandbox/README.md`.
+the e2e path is selected, see `tests/e2e/volume/README.md`,
+`tests/e2e/sandbox/README.md` and `tests/e2e/template/README.md`.
 """
 
 from typing import Any, Dict, Iterator
